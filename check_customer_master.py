@@ -102,7 +102,36 @@ def smtp_credentials():
     return None, None
 
 
+ASSIGNEE = "brianirsyad-scarlett"
+
+
+def _send_via_issue(subject, body, attachment=None):
+    """Queue the mail as a MAIL| issue assigned to the owner; a Power Automate flow ("When a new issue
+    is opened and assigned to me" -> Outlook "Send an email") sends it. No SMTP password needed."""
+    import json as _json
+    import urllib.request as _rq
+    token, repo = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
+    if not (token and repo):
+        return False
+    if attachment and os.path.exists(str(attachment)):
+        body += chr(10) * 2 + open(str(attachment), encoding="utf-8", errors="replace").read()[:20000]
+    req = _rq.Request(
+        f"https://api.github.com/repos/{repo}/issues", method="POST",
+        data=_json.dumps({"title": f"MAIL|{subject}", "body": body, "assignees": [ASSIGNEE]}).encode(),
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+    try:
+        with _rq.urlopen(req, timeout=60) as resp:
+            print(f"queued mail issue #{_json.load(resp)['number']}: {subject}")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"::warning::could not open the mail issue: {exc}")
+        return False
+
+
+
 def send(subject, body, attachment=None):
+    if _send_via_issue(subject, body, attachment):
+        return True
     user, pw = smtp_credentials()
     if not (user and pw):
         print("  No SMTP credentials (SMTP_USER/SMTP_APP_PASSWORD or ~/.b2b_email.env) - email not sent.")

@@ -13,6 +13,11 @@ on:
     # The export takes ~6 min, so by :55 the Sell In + PCC gate sees it finished.
     - cron: "12 * * * *"
 
+permissions:
+  contents: read
+  actions: read
+  issues: write   # notify opens a MAIL| issue; Power Automate mails it
+
 concurrency:
   group: odoo-export
   cancel-in-progress: false
@@ -85,6 +90,7 @@ jobs:
         continue-on-error: true
         env:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ github.workspace }}/gcp_key.json
+          GITHUB_TOKEN: ${{ github.token }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
         run: python check_customer_master.py ${{ inputs.force_email && '--force-email' || '' }}
