@@ -64,12 +64,92 @@ def excel_clean_trim_upper(*parts):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def unnest_sales_analysis(path):
-    """Flatten the indented Sales Analysis pivot export into leaf (product) rows."""
-    df_raw = pd.read_excel(path, header=None)
-    current = {col: None for col in LEVEL_COLS}
-    rows = []
+class _PivotNode:
+    __slots__ = ("level", "label", "vec", "children", "parent")
 
+    def __init__(self, level, label, vec):
+        self.level, self.label, self.vec = level, label, vec
+        self.children, self.parent = [], None
+
+
+def _l1(v):
+    return float(abs(v).sum())
+
+
+def _reattach_misplaced(nodes):
+    """Move subtrees that Odoo printed under the wrong parent back to the right one.
+
+    Odoo's pivot export can print an order's rows at the end of the sheet, after
+    an unrelated group, when the order only has values in a column group of its
+    own (2026-12-03: SO/56187, a Sumber Alfaria order whose quantities sat in a
+    "None" column block, came out under CV. Sutanto Group Makmur). Indentation
+    alone then hands it the wrong customer. Every header row is the sum of its
+    children, so the wrong parent shows a surplus and the real one an equal
+    deficit (same level): move the child until both balance.
+    """
+    def deficit(n):
+        return n.vec - sum((c.vec for c in n.children), start=n.vec * 0)
+
+    moved = []
+    headers = [n for n in nodes if n.children]
+    by_level = {}
+    for n in headers:
+        by_level.setdefault(n.level, []).append(n)
+    # Nodes whose own children sum short of their total (missing children), by level.
+    short = {lvl: [n for n in ns if _l1(deficit(n)) > 1e-6] for lvl, ns in by_level.items()}
+
+    for parent in headers:
+        d_parent = deficit(parent)
+        if _l1(d_parent) <= 1e-6:
+            continue
+        for child in reversed(list(parent.children)):
+            d_parent = deficit(parent)
+            if _l1(d_parent) <= 1e-6:
+                break
+            if _l1(d_parent + child.vec) >= _l1(d_parent):
+                continue  # removing it would not reduce the surplus
+            best, best_res = None, None
+            for cand in short.get(parent.level, []):
+                if cand is parent:
+                    continue
+                d_cand = deficit(cand)
+                res = _l1(d_cand - child.vec)
+                if res < _l1(d_cand) and (best_res is None or res < best_res):
+                    best, best_res = cand, res
+            if best is None:
+                continue
+            parent.children.remove(child)
+            best.children.append(child)
+            child.parent = best
+            moved.append((child.label, parent.label, best.label))
+
+    for child_label, old, new in moved:
+        print(f"  Re-parented misplaced pivot rows: {child_label}: '{old}' -> '{new}'")
+    leftover = [n for n in headers if _l1(deficit(n)) > 1e-6]
+    if leftover:
+        print(f"  WARNING: {len(leftover)} Sales Analysis group(s) still do not add up "
+              f"(e.g. level {leftover[0].level} '{leftover[0].label}')")
+
+
+def unnest_sales_analysis(path):
+    """Flatten the indented Sales Analysis pivot export into leaf (product) rows.
+
+    The export can have several column blocks (one per column group, e.g.
+    "Sales" and "None"), each repeating the five metrics. Every metric is the
+    sum over all blocks; reading only the first block dropped quantities.
+    """
+    df_raw = pd.read_excel(path, header=None)
+    metric_header = df_raw.iloc[2, 1:].tolist() if len(df_raw) > 2 else []
+    metric_cols = {
+        m: [i for i, h in enumerate(metric_header, start=1) if str(h).strip() == m]
+        for m in METRIC_COLS
+    }
+    for m, cols in metric_cols.items():
+        if not cols:
+            metric_cols[m] = [METRIC_COLS.index(m) + 1]  # old single-block layout
+    n_val = max(1, df_raw.shape[1] - 1)
+
+    nodes, stack = [], []
     for _, row in df_raw.iloc[3:].iterrows():
         label = row.iloc[0]
         if pd.isna(label) or str(label).strip() in ("", "Total"):
@@ -78,23 +158,41 @@ def unnest_sales_analysis(path):
         text = str(label)
         spaces = len(text) - len(text.lstrip(" "))
         level_idx = (spaces // 5) - 1
-        clean_val = text.strip()
+        if not 0 <= level_idx < len(LEVEL_COLS):
+            continue
 
-        if 0 <= level_idx < len(LEVEL_COLS):
-            current[LEVEL_COLS[level_idx]] = clean_val
-            for k in range(level_idx + 1, len(LEVEL_COLS)):
-                current[LEVEL_COLS[k]] = None
+        vec = pd.to_numeric(row.iloc[1:1 + n_val], errors="coerce").fillna(0).to_numpy(dtype=float)
+        node = _PivotNode(level_idx, text.strip(), vec)
+        while stack and stack[-1].level >= level_idx:
+            stack.pop()
+        if stack:
+            node.parent = stack[-1]
+            stack[-1].children.append(node)
+        stack.append(node)
+        nodes.append(node)
 
-            # Only leaf (product) rows carry a "[<barcode>" style item code.
-            if level_idx == len(LEVEL_COLS) - 1 and "[8" in clean_val:
-                record = current.copy()
-                for i, metric in enumerate(METRIC_COLS, start=1):
-                    value = row.iloc[i] if i < len(row) else 0
-                    record[metric] = pd.to_numeric(value, errors="coerce") or 0
-                rows.append(record)
+    _reattach_misplaced(nodes)
+
+    rows = []
+    last = len(LEVEL_COLS) - 1
+    for node in nodes:
+        # Only leaf (product) rows carry a "[<barcode>" style item code.
+        if node.level != last or "[8" not in node.label:
+            continue
+        record = {col: None for col in LEVEL_COLS}
+        n = node
+        while n is not None:
+            record[LEVEL_COLS[n.level]] = n.label
+            n = n.parent
+        for metric, cols in metric_cols.items():
+            record[metric] = float(sum(node.vec[c - 1] for c in cols if c - 1 < len(node.vec)))
+        rows.append(record)
 
     # An empty quarter (just started, no orders yet) still needs the full column set.
     result = pd.DataFrame(rows, columns=LEVEL_COLS + METRIC_COLS)
+    for metric in METRIC_COLS:  # keep whole quantities as ints, as before
+        if len(result) and (result[metric] % 1 == 0).all():
+            result[metric] = result[metric].astype("int64")
     result["CreatedOn"] = pd.to_datetime(result["CreatedOn"], format="%d %b %Y", errors="coerce")
     return result
 
